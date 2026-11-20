@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Voice Log</title>
+  <style>
+    .entry-form {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <form class="entry-form" @submit.prevent="addEntry">
+      <textarea
+        v-model="inputText"
+        @keydown.enter.exact.prevent="addEntry"
+        rows="3"
+        cols="50"
+        wrap="off"
+        placeholder="Enter text here"
+      ></textarea>
+      <button type="submit">Submit</button>
+    </form>
+
+    <p>Records</p>
+    <textarea
+      v-model="outputText"
+      rows="30"
+      cols="50"
+      wrap="off"
+      aria-label="Recorded entries"
+    ></textarea>
+  </div>
+
+  <script src="https://unpkg.com/vue@3/dist/vue.global.prod.js"></script>
+  <script>
+    const { createApp, ref } = Vue;
+
+    createApp({
+      setup() {
+        const inputText = ref("");
+        const outputText = ref("");
+
+        function addEntry() {
+          if (!inputText.value.trim()) return;
+
+          const now = new Date();
+          const pad = (value) => String(value).padStart(2, "0");
+          
+          outputText.value += `[${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}] ${inputText.value.replaceAll("\n", "\\n")}\n`;
+          inputText.value = "";
+        }
+
+        return { inputText, addEntry, outputText };
+      }
+    }).mount("#app");
+  </script>
+</body>
+</html>
