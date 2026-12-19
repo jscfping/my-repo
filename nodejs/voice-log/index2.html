@@ -1,0 +1,700 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Voice STT Local</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    [v-cloak] { display: none; }
+  </style>
+</head>
+<body
+  class="bg-slate-100 text-slate-800"
+>
+  <div
+    id="app"
+    v-cloak
+    class="mx-auto max-w-3xl space-y-4 p-4"
+  >
+    <div>
+      <h1
+        class="text-xl font-bold"
+      >Voice STT Local（瀏覽器內辨識）</h1>
+      <p
+        class="text-sm text-slate-500"
+      >Silero VAD 切段＋Whisper，在你的瀏覽器裡跑，不用 API key。第一次要下載模型，之後瀏覽器會快取。</p>
+    </div>
+
+    <!-- 設定 -->
+    <section
+      class="space-y-3 rounded-xl bg-white p-4 shadow"
+    >
+      <div
+        class="grid gap-3 text-sm sm:grid-cols-3"
+      >
+        <label
+          class="block"
+        >
+          <span
+            class="mb-1 block font-semibold"
+          >模型</span>
+          <select
+            v-model="modelId"
+            :disabled="isListening || loading"
+            class="w-full rounded-lg border border-slate-300 px-2 py-2"
+          >
+            <option v-for="m in MODELS" :key="m.id" :value="m.id">{{ m.label }}</option>
+          </select>
+        </label>
+        <label
+          class="block"
+        >
+          <span
+            class="mb-1 block font-semibold"
+          >運算方式</span>
+          <select
+            v-model="device"
+            :disabled="isListening || loading"
+            class="w-full rounded-lg border border-slate-300 px-2 py-2"
+          >
+            <option value="auto">自動（有 WebGPU 就用）</option>
+            <option value="webgpu">WebGPU（顯卡，快）</option>
+            <option value="wasm">WASM（CPU，穩）</option>
+          </select>
+        </label>
+        <label
+          class="block"
+        >
+          <span
+            class="mb-1 block font-semibold"
+          >語言</span>
+          <select
+            v-model="language"
+            class="w-full rounded-lg border border-slate-300 px-2 py-2"
+          >
+            <option value="zh">中文（可夾英文）</option>
+            <option value="en">English</option>
+            <option value="auto">每段自動判斷中／英（較慢）</option>
+          </select>
+        </label>
+      </div>
+
+      <div
+        class="flex flex-wrap items-center gap-4 text-sm"
+      >
+        <button
+          type="button"
+          @click="loadModel"
+          :disabled="isListening || loading"
+          class="rounded-lg border border-slate-300 px-3 py-1 hover:bg-slate-50 disabled:opacity-50"
+        >{{ ready ? "重新載入模型" : "載入模型" }}</button>
+        <label
+          class="flex items-center gap-1"
+        >
+          <input type="checkbox" v-model="toTraditional">
+          簡體轉繁體
+        </label>
+        <span
+          :class="ready ? &quot;text-green-700&quot; : &quot;text-slate-500&quot;"
+          class="text-xs"
+        >{{ modelStatus }}</span>
+      </div>
+
+      <div
+        v-if="loading"
+        class="h-2 w-full overflow-hidden rounded-full bg-slate-200"
+      >
+        <div
+          :style="{ width: loadPercent + &quot;%&quot; }"
+          class="h-full bg-blue-500 transition-all"
+        ></div>
+      </div>
+    </section>
+
+    <!-- 錄音 -->
+    <section
+      class="space-y-3 rounded-xl bg-white p-4 shadow"
+    >
+      <div
+        class="flex flex-wrap items-center gap-3"
+      >
+        <button
+          type="button"
+          @click="toggleListening"
+          :disabled="starting || !ready"
+          :class="isListening ? &quot;bg-red-600 hover:bg-red-700&quot; : &quot;bg-blue-600 hover:bg-blue-700&quot;"
+          class="rounded-xl px-5 py-3 font-semibold text-white disabled:opacity-50"
+        >{{ isListening ? "停止聆聽" : (ready ? "開始聆聽" : "等模型載好") }}</button>
+        <span
+          v-if="isListening"
+          :class="inSpeech ? &quot;text-red-600&quot; : &quot;text-slate-500&quot;"
+          class="flex items-center gap-2 text-sm"
+        >
+          <span
+            :class="inSpeech ? &quot;animate-pulse bg-red-600&quot; : &quot;bg-slate-400&quot;"
+            class="inline-block h-3 w-3 rounded-full"
+          ></span>
+          {{ inSpeech ? "收音中" : "等你開口" }}
+        </span>
+        <span
+          v-if="pending"
+          class="text-sm text-blue-600"
+        >辨識中 {{ pending }} 段</span>
+        <div
+          v-if="isListening"
+          role="meter"
+          aria-label="麥克風音量"
+          :aria-valuenow="Math.round(micLevel * 100)"
+          aria-valuemin="0"
+          aria-valuemax="100"
+          class="flex items-center gap-2 text-xs text-slate-500"
+        >
+          <span>音量</span>
+          <div class="h-2 w-32 overflow-hidden rounded-full bg-slate-200">
+            <div
+              :style="{ width: (micLevel * 100) + '%' }"
+              class="h-full rounded-full bg-emerald-500 transition-all duration-75"
+            ></div>
+          </div>
+        </div>
+      </div>
+
+      <div
+        class="grid gap-3 text-sm sm:grid-cols-2"
+      >
+        <label
+          class="block"
+        >
+          <span
+            class="mb-1 block font-semibold"
+          >停頓多久切一段：{{ redemptionMs }} 毫秒</span>
+          <input
+            type="range"
+            min="300"
+            max="2000"
+            step="100"
+            v-model.number="redemptionMs"
+            @change="applyVadOptions"
+            class="w-full"
+          >
+        </label>
+        <label
+          class="block"
+        >
+          <span
+            class="mb-1 block font-semibold"
+          >判定是人聲的門檻：{{ speechThreshold.toFixed(2) }}</span>
+          <input
+            type="range"
+            min="0.2"
+            max="0.9"
+            step="0.05"
+            v-model.number="speechThreshold"
+            @change="applyVadOptions"
+            class="w-full"
+          >
+        </label>
+      </div>
+      <p
+        class="text-xs text-slate-500"
+      >Silero VAD 聽到人聲就開始收，停頓超過設定時間就切成一段送給 Whisper，每行的時間是那段開口的時間。旁邊吵就把門檻調高。</p>
+      <p
+        v-if="message"
+        class="text-sm text-amber-700"
+      >{{ message }}</p>
+
+      <ul
+        v-if="jobs.length"
+        class="space-y-1 text-xs"
+      >
+        <li
+          v-for="job in jobs.slice(0, 6)"
+          :key="job.id"
+          class="flex flex-wrap gap-x-2 text-slate-600"
+        >
+          <span
+            class="font-mono"
+          >{{ job.clock }}</span>
+          <span>{{ job.audioSeconds.toFixed(1) }} 秒</span>
+          <span
+            :class="job.status === &quot;失敗&quot; ? &quot;text-red-600&quot; : job.status === &quot;完成&quot; ? &quot;text-green-700&quot; : &quot;text-blue-600&quot;"
+            class="font-semibold"
+          >{{ job.status }}</span>
+          <span v-if="job.lang">{{ job.lang }}</span>
+          <span v-if="job.ms">{{ (job.ms / 1000).toFixed(2) }} 秒辨識</span>
+          <span
+            v-if="job.error"
+            class="w-full text-red-600"
+          >{{ job.error }}</span>
+        </li>
+      </ul>
+    </section>
+
+    <!-- 紀錄 -->
+    <section
+      class="space-y-2 rounded-xl bg-white p-4 shadow"
+    >
+      <form
+        @submit.prevent="addEntry"
+        class="flex items-center gap-2"
+      >
+        <textarea
+          v-model="inputText"
+          @keydown.enter.exact.prevent="addEntry"
+          rows="2"
+          placeholder="也可以直接打字，Enter 送出"
+          class="flex-1 rounded-lg border border-slate-300 p-2 text-sm"
+        ></textarea>
+        <button
+          type="submit"
+          class="rounded-lg bg-slate-700 px-4 py-2 text-sm text-white hover:bg-slate-800"
+        >Submit</button>
+      </form>
+
+      <div
+        class="flex items-center justify-between"
+      >
+        <p
+          class="text-sm font-semibold"
+        >Records</p>
+        <div
+          class="flex gap-2"
+        >
+          <button
+            type="button"
+            @click="copyLog"
+            class="rounded-lg border border-slate-300 px-3 py-1 text-xs hover:bg-slate-50"
+          >{{ copied ? "已複製" : "複製" }}</button>
+          <button
+            type="button"
+            @click="outputText = &quot;&quot;"
+            class="rounded-lg border border-slate-300 px-3 py-1 text-xs hover:bg-slate-50"
+          >清空</button>
+        </div>
+      </div>
+      <textarea
+        v-model="outputText"
+        rows="16"
+        wrap="off"
+        aria-label="Recorded entries"
+        class="w-full rounded-lg border border-slate-300 p-2 font-mono text-sm"
+      ></textarea>
+    </section>
+
+    <p
+      class="text-xs text-slate-500"
+    >要放在 https 網址（或 localhost）才能開麥克風。模型檔從 Hugging Face 下載，程式從 jsDelivr 載入。</p>
+  </div>
+
+  <!-- Whisper 跑在 Web Worker 裡，辨識時畫面不會卡住 -->
+  <script type="text/plain" id="asr-worker-src">
+    let pipeline = null;
+    let env = null;
+    let Tensor = null;
+    const libReady = import("https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1/dist/transformers.min.js")
+      .then((m) => {
+        pipeline = m.pipeline;
+        env = m.env;
+        Tensor = m.Tensor;
+        env.allowLocalModels = false;
+        self.postMessage({ type: "status", text: "transformers.js 已載入" });
+      })
+      .catch((e) => {
+        self.postMessage({ type: "load-error", text: "transformers.js 載入失敗：" + e.message });
+        throw e;
+      });
+
+    let asr = null;
+    let chain = Promise.resolve();
+
+    async function load(opts) {
+      await libReady;
+      asr = null;
+      const files = {};
+      self.postMessage({ type: "status", text: "連線到 Hugging Face…" });
+      const progress = (p) => {
+        if (p.status === "initiate" || p.status === "download") {
+          self.postMessage({ type: "status", text: "準備下載 " + (p.file || "") });
+        } else if (p.status === "done" && p.file) {
+          self.postMessage({ type: "status", text: "下載完成 " + p.file });
+        } else if (p.status === "ready") {
+          self.postMessage({ type: "status", text: "模型初始化中…" });
+        }
+        if (p.status === "progress" && p.total) {
+          files[p.file] = { loaded: p.loaded, total: p.total };
+          let loaded = 0;
+          let total = 0;
+          for (const f of Object.values(files)) {
+            loaded += f.loaded;
+            total += f.total;
+          }
+          self.postMessage({ type: "progress", loaded: loaded, total: total });
+        }
+      };
+      let device = opts.device;
+      if (device === "auto") device = (self.navigator.gpu && !/Android|iPhone|iPad/i.test(self.navigator.userAgent)) ? "webgpu" : "wasm";
+      const tryLoad = (dev) => pipeline("automatic-speech-recognition", opts.model, {
+        device: dev,
+        dtype: dev === "webgpu" ? { encoder_model: "fp32", decoder_model_merged: "q4" } : "q8",
+        progress_callback: progress
+      });
+      try {
+        asr = await tryLoad(device);
+      } catch (e) {
+        if (device !== "webgpu") throw e;
+        self.postMessage({ type: "note", text: "WebGPU 載入失敗，改用 WASM：" + e.message });
+        device = "wasm";
+        asr = await tryLoad(device);
+      }
+      self.postMessage({ type: "ready", device: device });
+    }
+
+    // transformers.js 的 Whisper 不會自己判斷語言，這裡只比較 zh 和 en 兩個語言 token 的分數
+    async function detectLanguage(audio) {
+      const tokenizer = asr.tokenizer;
+      const sot = tokenizer.model.tokens_to_ids.get("<|startoftranscript|>");
+      const zh = tokenizer.model.tokens_to_ids.get("<|zh|>");
+      const en = tokenizer.model.tokens_to_ids.get("<|en|>");
+      const inputs = await asr.processor(audio);
+      const out = await asr.model({
+        input_features: inputs.input_features,
+        decoder_input_ids: new Tensor("int64", BigInt64Array.from([BigInt(sot)]), [1, 1])
+      });
+      const logits = out.logits.data;
+      return logits[en] > logits[zh] ? "en" : "zh";
+    }
+
+    async function transcribe(job) {
+      const t0 = performance.now();
+      let language = job.language;
+      if (language === "auto") {
+        try {
+          language = await detectLanguage(job.audio);
+        } catch (e) {
+          language = "zh";
+        }
+      }
+      const out = await asr(job.audio, {
+        language: language,
+        task: "transcribe",
+        chunk_length_s: 30,
+        stride_length_s: 5
+      });
+      self.postMessage({ type: "result", id: job.id, text: (out.text || "").trim(), lang: language, ms: performance.now() - t0 });
+    }
+
+    self.onmessage = (event) => {
+      const msg = event.data;
+      if (msg.type === "load") {
+        chain = chain.then(() => load(msg)).catch((e) => self.postMessage({ type: "load-error", text: e.message }));
+      } else if (msg.type === "transcribe") {
+        chain = chain.then(() => transcribe(msg)).catch((e) => self.postMessage({ type: "error", id: msg.id, text: e.message }));
+      }
+    };
+  </script>
+
+  <script src="https://unpkg.com/vue@3/dist/vue.global.prod.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.wasm.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@ricky0123/vad-web@0.0.31/dist/bundle.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/opencc-js@1.4.2/dist/umd/cn2t.js"></script>
+  <script>
+    const { createApp, ref, computed, onBeforeUnmount } = Vue;
+
+    const MODELS = [
+      { id: "onnx-community/whisper-tiny", label: "Whisper tiny（約 40MB，最快，錯字多）" },
+      { id: "onnx-community/whisper-base", label: "Whisper base（約 80MB，建議）" },
+      { id: "onnx-community/whisper-small", label: "Whisper small（約 250MB，較準較慢）" }
+    ];
+
+    const VAD_ASSETS = "https://cdn.jsdelivr.net/npm/@ricky0123/vad-web@0.0.31/dist/";
+    const ORT_ASSETS = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/";
+    const SAMPLE_RATE = 16000;
+
+    function pad(value) {
+      return String(value).padStart(2, "0");
+    }
+
+    function makeStamp(date) {
+      return date.getFullYear() + pad(date.getMonth() + 1) + pad(date.getDate()) + "_" + pad(date.getHours()) + pad(date.getMinutes()) + pad(date.getSeconds());
+    }
+
+    function makeClock(date) {
+      return pad(date.getHours()) + ":" + pad(date.getMinutes()) + ":" + pad(date.getSeconds());
+    }
+
+    createApp({
+      setup() {
+        const modelId = ref("onnx-community/whisper-base");
+        const device = ref("auto");
+        const language = ref("zh");
+        const toTraditional = ref(true);
+        const loading = ref(false);
+        const ready = ref(false);
+        const loadPercent = ref(0);
+        const loadedDevice = ref("");
+        const modelStatus = ref("模型還沒載入");
+
+        // 每秒更新一次下載進度：百分比、MB、速度、已等幾秒
+        const dl = { loaded: 0, total: 0, prev: 0, start: 0, phase: "", timer: null };
+        function renderProgress() {
+          const secs = Math.round((Date.now() - dl.start) / 1000);
+          if (dl.total) {
+            const pct = Math.floor(dl.loaded / dl.total * 100);
+            const speed = Math.max(0, dl.loaded - dl.prev) / 1048576;
+            loadPercent.value = pct;
+            modelStatus.value = "下載 " + pct + "%（" + (dl.loaded / 1048576).toFixed(1) + " / " + (dl.total / 1048576).toFixed(1) + " MB，" + speed.toFixed(1) + " MB/s）· 已 " + secs + " 秒";
+          } else {
+            modelStatus.value = dl.phase + " · 已 " + secs + " 秒";
+          }
+          if (dl.total && dl.loaded >= dl.total && dl.phase) {
+            modelStatus.value = dl.phase + " · 已 " + secs + " 秒";
+          }
+        }
+
+        const isListening = ref(false);
+        const starting = ref(false);
+        const inSpeech = ref(false);
+        const micLevel = ref(0);
+        const redemptionMs = ref(600);
+        const speechThreshold = ref(0.5);
+        const message = ref("");
+        const jobs = ref([]);
+        const inputText = ref("");
+        const outputText = ref("");
+        const copied = ref(false);
+
+        const pending = computed(() => jobs.value.filter((j) => j.status === "辨識中").length);
+
+        let vad = null;
+        let speechStart = null;
+        let jobId = 0;
+        let nextToWrite = 1;
+        const finished = {};
+        const jobById = {};
+
+        let converter = null;
+        try {
+          converter = window.OpenCC ? OpenCC.Converter({ from: "cn", to: "twp" }) : null;
+        } catch (e) {
+          converter = null;
+        }
+
+        const workerUrl = URL.createObjectURL(new Blob([document.getElementById("asr-worker-src").textContent], { type: "text/javascript" }));
+        const worker = new Worker(workerUrl, { type: "module" });
+
+        worker.onmessage = (event) => {
+          const msg = event.data;
+          if (msg.type === "progress") {
+            dl.loaded = msg.loaded;
+            dl.total = msg.total;
+            loadPercent.value = msg.total ? Math.round(msg.loaded / msg.total * 100) : 0;
+          } else if (msg.type === "status") {
+            if (loading.value) {
+              dl.phase = msg.text;
+              renderProgress();
+            }
+          } else if (msg.type === "note") {
+            message.value = msg.text;
+          } else if (msg.type === "ready") {
+            loading.value = false;
+            ready.value = true;
+            loadedDevice.value = msg.device;
+            modelStatus.value = "模型好了（" + msg.device.toUpperCase() + "）";
+          } else if (msg.type === "load-error") {
+            loading.value = false;
+            ready.value = false;
+            modelStatus.value = "模型載入失敗";
+            message.value = "模型載入失敗：" + msg.text;
+          } else if (msg.type === "result" || msg.type === "error") {
+            const job = jobById[msg.id];
+            if (!job) return;
+            if (msg.type === "result") {
+              let text = msg.text;
+              if (converter && toTraditional.value) text = converter(text);
+              job.status = text ? "完成" : "沒聽到字";
+              job.lang = msg.lang;
+              job.ms = msg.ms;
+              finished[msg.id] = text;
+            } else {
+              job.status = "失敗";
+              job.error = msg.text;
+              finished[msg.id] = "";
+            }
+            flushLog();
+          }
+        };
+
+        worker.onerror = (event) => {
+          loading.value = false;
+          message.value = "Worker 出錯：" + (event.message || "無法載入 transformers.js");
+        };
+
+        // 照開口順序寫進紀錄
+        function flushLog() {
+          while (nextToWrite in finished) {
+            const text = finished[nextToWrite];
+            const job = jobById[nextToWrite];
+            if (text) appendLine(job.date, text);
+            delete finished[nextToWrite];
+            nextToWrite++;
+          }
+        }
+
+        function loadModel() {
+          loading.value = true;
+          ready.value = false;
+          loadPercent.value = 0;
+          message.value = "";
+          dl.loaded = 0;
+          dl.total = 0;
+          dl.prev = 0;
+          dl.start = Date.now();
+          dl.phase = "準備下載模型…";
+          renderProgress();
+          clearInterval(dl.timer);
+          dl.timer = setInterval(function () {
+            if (!loading.value) {
+              clearInterval(dl.timer);
+              return;
+            }
+            renderProgress();
+            dl.prev = dl.loaded;
+          }, 1000);
+          worker.postMessage({ type: "load", model: modelId.value, device: device.value });
+        }
+
+        function appendLine(date, text) {
+          outputText.value += "[" + makeStamp(date) + "] " + text.replaceAll("\n", "\\n") + "\n";
+        }
+
+        function addEntry() {
+          if (!inputText.value.trim()) return;
+          appendLine(new Date(), inputText.value);
+          inputText.value = "";
+        }
+
+        function sendSegment(audio, date) {
+          const id = ++jobId;
+          jobs.value.unshift({
+            id: id,
+            date: date,
+            clock: makeClock(date),
+            audioSeconds: audio.length / SAMPLE_RATE,
+            status: "辨識中",
+            lang: "",
+            ms: 0,
+            error: ""
+          });
+          jobById[id] = jobs.value[0];
+          worker.postMessage({ type: "transcribe", id: id, audio: audio, language: language.value }, [audio.buffer]);
+        }
+
+        function vadOptions() {
+          return {
+            positiveSpeechThreshold: speechThreshold.value,
+            negativeSpeechThreshold: Math.max(0.05, speechThreshold.value - 0.15),
+            redemptionMs: redemptionMs.value,
+            preSpeechPadMs: 300,
+            minSpeechMs: 250
+          };
+        }
+
+        function applyVadOptions() {
+          if (vad) vad.setOptions(vadOptions());
+        }
+
+        async function startListening() {
+          message.value = "";
+          if (!navigator.mediaDevices || !window.AudioWorkletNode) {
+            message.value = "這個瀏覽器不支援錄音，或頁面不是 https。";
+            return;
+          }
+          if (!window.vad || !window.ort) {
+            message.value = "VAD 程式沒載入，檢查網路或 jsDelivr 有沒有被擋。";
+            return;
+          }
+          starting.value = true;
+          try {
+            if (!vad) {
+              vad = await window.vad.MicVAD.new(Object.assign({
+                model: "v5",
+                baseAssetPath: VAD_ASSETS,
+                onnxWASMBasePath: ORT_ASSETS,
+                startOnLoad: false,
+                submitUserSpeechOnPause: true,
+                onSpeechStart: () => {
+                  inSpeech.value = true;
+                  speechStart = new Date();
+                },
+                onFrameProcessed: (_probabilities, frame) => {
+                  let sumSquares = 0;
+                  for (let i = 0; i < frame.length; i++) {
+                    sumSquares += frame[i] * frame[i];
+                  }
+                  const rms = Math.sqrt(sumSquares / frame.length);
+                  micLevel.value = Math.min(1, rms * 8);
+                },
+                onVADMisfire: () => {
+                  inSpeech.value = false;
+                  speechStart = null;
+                },
+                onSpeechEnd: (audio) => {
+                  inSpeech.value = false;
+                  const date = speechStart || new Date(Date.now() - audio.length / SAMPLE_RATE * 1000);
+                  speechStart = null;
+                  sendSegment(audio, date);
+                }
+              }, vadOptions()));
+            }
+            await vad.start();
+            isListening.value = true;
+          } catch (e) {
+            micLevel.value = 0;
+            message.value = "開不了麥克風或 VAD：" + e.message;
+          }
+          starting.value = false;
+        }
+
+        async function stopListening() {
+          if (vad) await vad.pause();
+          isListening.value = false;
+          inSpeech.value = false;
+          micLevel.value = 0;
+        }
+
+        function toggleListening() {
+          if (isListening.value) stopListening();
+          else startListening();
+        }
+
+        async function copyLog() {
+          try {
+            await navigator.clipboard.writeText(outputText.value);
+            copied.value = true;
+            setTimeout(() => { copied.value = false; }, 1500);
+          } catch (e) {
+            message.value = "複製失敗：" + e.message;
+          }
+        }
+
+        onBeforeUnmount(() => {
+          if (vad) vad.destroy();
+          worker.terminate();
+          URL.revokeObjectURL(workerUrl);
+        });
+
+        loadModel();
+
+        return {
+          MODELS, modelId, device, language, toTraditional,
+          loading, ready, loadPercent, loadedDevice, modelStatus,
+          isListening, starting, inSpeech, redemptionMs, speechThreshold,
+          micLevel, message, jobs, pending, inputText, outputText, copied,
+          loadModel, toggleListening, applyVadOptions, addEntry, copyLog
+        };
+      }
+    }).mount("#app");
+  </script>
+</body>
+</html>
